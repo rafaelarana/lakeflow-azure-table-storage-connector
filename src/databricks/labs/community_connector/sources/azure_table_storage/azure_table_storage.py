@@ -15,9 +15,13 @@ Ingestion modes (table option ``ingestion_mode``):
     indexed, so each run still scans the table server-side; it saves transfer
     and target work, not source work.
 ``cdc_with_deletes``
-    ``cdc`` plus a delete flow driven by a boolean soft-delete property (table
-    option ``soft_delete_property``, e.g. ``IsDeleted``). Hard deletes remain
-    invisible: pair with a periodic full refresh or an external reconciliation.
+    ``cdc`` plus a delete flow driven by a soft-delete property (table option
+    ``soft_delete_property``, e.g. ``IsDeleted``). A row counts as deleted when
+    the property is boolean ``true``, the integer ``1`` (Int32 or Int64) or the string
+    ``"true"`` / ``"True"`` / ``"TRUE"`` / ``"1"``: the same set is used to drop
+    rows from the upsert flow and to select them (server-side) for the delete
+    flow, so no row can fall between the two. Hard deletes remain invisible:
+    pair with a periodic full refresh or an external reconciliation.
 
 The mode can also be set per table on the connection with ``ingestion_modes``
 (JSON object ``{"<table>": "<mode>"}``). Some managed runtimes do not forward
@@ -28,6 +32,7 @@ takes precedence over the ``snapshot`` default.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterator
@@ -52,6 +57,30 @@ PRIMARY_KEYS = ["PartitionKey", "RowKey"]
 CURSOR_FIELD = "Timestamp"
 
 
+# Soft-delete flag values treated as "deleted". Must match _soft_delete_filter() exactly.
+_DELETED_STRINGS = ("true", "True", "TRUE", "1")
+
+
+def _is_soft_deleted(value) -> bool:
+    """``value`` is the JSON value of the property (Edm.Int64 arrives as a string, e.g. "1")."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    return isinstance(value, str) and value in _DELETED_STRINGS
+
+
+def _soft_delete_filter(prop: str) -> str:
+    """OData filter selecting exactly the rows _is_soft_deleted() flags.
+
+    The Table service compares a property only with a literal of its own type, so
+    the typed alternatives don't interfere with each other."""
+    alts = [f"{prop} eq true", f"{prop} eq 1", f"{prop} eq 1L"] + [
+        f"{prop} eq '{v}'" for v in _DELETED_STRINGS
+    ]
+    return " or ".join(alts)
+
+
 def _truthy(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1", "yes", "y")
@@ -68,6 +97,13 @@ def _int_option(options: dict[str, str], name: str, default: int) -> int:
         raise ValueError(f"Option '{name}' must be an integer, got {raw!r}") from exc
 
 
+def _positive_int_option(options: dict[str, str], name: str, default: int, minimum: int = 1) -> int:
+    value = _int_option(options, name, default)
+    if value < minimum:
+        raise ValueError(f"Option '{name}' must be >= {minimum}, got {value}")
+    return value
+
+
 class AzureTableStorageLakeflowConnect(LakeflowConnect):
     """Read-only connector for the Azure Table service (Storage accounts)."""
 
@@ -79,7 +115,10 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
             sas_token=options.get("sas_token"),
             access_token=options.get("access_token"),
             endpoint=options.get("endpoint"),
-            max_retries=_int_option(options, "max_retries", 6),
+            max_retries=_positive_int_option(options, "max_retries", 6, minimum=0),
+            tenant_id=options.get("tenant_id"),
+            client_id=options.get("client_id"),
+            client_secret=options.get("client_secret"),
         )
         configured = options.get("tables") or ""
         self._configured_tables = [t.strip() for t in configured.split(",") if t.strip()]
@@ -98,8 +137,17 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
         # instance (one trigger). Rows committed after it are picked up by the next
         # trigger. The safety lag absorbs clock skew between the driver and the
         # storage front-end, which stamps ``Timestamp``.
-        lag = _int_option(options, "cursor_safety_lag_seconds", 5)
-        self._init_time = datetime.now(timezone.utc) - timedelta(seconds=lag)
+        #
+        # With a continuous / processingTime trigger the same instance serves every
+        # micro-batch, so a fixed cap would freeze ingestion after the first window.
+        # ``cursor_refresh_seconds`` (connection option, default 0 = fixed cap, right
+        # for triggered / availableNow runs) moves the cap forward to now − lag once
+        # the current cap has been fully read and at least that many seconds passed.
+        self._lag = timedelta(
+            seconds=_positive_int_option(options, "cursor_safety_lag_seconds", 5, minimum=0)
+        )
+        self._refresh = _positive_int_option(options, "cursor_refresh_seconds", 0, minimum=0)
+        self._init_time = datetime.now(timezone.utc) - self._lag
 
     # -- discovery -------------------------------------------------------------
 
@@ -113,18 +161,19 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
             raise ValueError(f"Table '{table_name}' is not available. Tables: {self.list_tables()}")
 
     def _mode(self, table_name: str, table_options: dict[str, str]) -> str:
-        mode = (
-            (self._table_modes.get(table_name) or table_options.get("ingestion_mode") or "snapshot")
-            .strip()
-            .lower()
-        )
+        raw = self._table_modes.get(table_name) or table_options.get("ingestion_mode") or "snapshot"
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"ingestion_mode for '{table_name}' must be one of {INGESTION_MODES}, got {raw!r}"
+            )
+        mode = raw.strip().lower()
         if mode not in INGESTION_MODES:
             raise ValueError(f"ingestion_mode must be one of {INGESTION_MODES}, got '{mode}'")
         return mode
 
     def _property_types(self, table_name: str, table_options: dict[str, str]) -> dict[str, str]:
         user_filter = table_options.get("filter") or None
-        sample = _int_option(table_options, "schema_sample_size", 1000)
+        sample = _positive_int_option(table_options, "schema_sample_size", 1000, minimum=0)
         key = (table_name, user_filter, sample)
         if key not in self._types_cache:
             entities = self._client.query(table_name, user_filter, limit=sample)
@@ -168,11 +217,11 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
             # soft-deleted rows are delivered as ordinary rows.
             if mode == "cdc" or not soft_delete:
                 return True
-            return not _truthy(entity.get(soft_delete, False))
+            return not _is_soft_deleted(entity.get(soft_delete))
 
         if mode == "snapshot":
             user_filter = table_options.get("filter") or None
-            page_size = _int_option(table_options, "page_size", MAX_PAGE_SIZE)
+            page_size = _positive_int_option(table_options, "page_size", MAX_PAGE_SIZE)
 
             def snapshot() -> Iterator[dict]:
                 pages = self._client.query_pages(table_name, user_filter, page_size=page_size)
@@ -203,8 +252,22 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
             table_options,
             keep=lambda e: True,
             convert=convert,
-            extra_filter=f"{soft_delete} eq true",
+            extra_filter=_soft_delete_filter(soft_delete),
         )
+
+    def _window_cap(self) -> datetime:
+        """Upper bound of a new incremental window (see __init__).
+
+        Fixed unless ``cursor_refresh_seconds`` > 0."""
+        if self._refresh:
+            now_cap = datetime.now(timezone.utc) - self._lag
+            if (now_cap - self._init_time).total_seconds() >= self._refresh:
+                self._init_time = now_cap
+        return self._init_time
+
+    @staticmethod
+    def _fingerprint(filter_expr: str) -> str:
+        return hashlib.sha256(filter_expr.encode("utf-8")).hexdigest()[:16]
 
     def _read_window(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self, table_name, start_offset, table_options, keep, convert, extra_filter
@@ -221,7 +284,11 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
         Timestamp, so a window can only be committed once fully read; the
         continuation token makes partial progress safe and lets
         ``max_records_per_batch`` bound every micro-batch. The window filter is
-        rebuilt from the offset, so a continuation always resumes the same query.
+        rebuilt from the offset plus the current options; a mid-window offset
+        carries a fingerprint of that query, and if the options changed since
+        (``filter``, ``cursor_lookback_seconds``) the continuation token is
+        discarded and the window is re-read from its start instead of resuming a
+        different query.
         ``cursor_lookback_seconds`` re-reads a slice before the watermark to
         tolerate commits that become visible late; replays are idempotent
         because the target is keyed by (PartitionKey, RowKey) and sequenced by
@@ -229,27 +296,41 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
         """
         start_offset = start_offset or {}
         watermark = start_offset.get("watermark")
+        lookback = timedelta(
+            seconds=_positive_int_option(table_options, "cursor_lookback_seconds", 60, minimum=0)
+        )
+
+        def build_filter(window_end: str) -> str:
+            clauses = [f"Timestamp lt {odata_datetime(parse_datetime(window_end))}"]
+            if watermark:
+                clauses.append(
+                    f"Timestamp ge {odata_datetime(parse_datetime(watermark) - lookback)}"
+                )
+            if table_options.get("filter"):
+                clauses.append(f"({table_options['filter']})")
+            if extra_filter:
+                clauses.append(f"({extra_filter})")
+            return " and ".join(clauses)
+
+        continuation = None
         if "next_pk" in start_offset:
             window_end = start_offset["window_end"]
-            continuation = (start_offset["next_pk"], start_offset.get("next_rk", ""))
+            filter_expr = build_filter(window_end)
+            # Offsets written before the fingerprint existed carry no "query":
+            # resume them as before.
+            if start_offset.get("query", self._fingerprint(filter_expr)) == self._fingerprint(
+                filter_expr
+            ):
+                continuation = (start_offset["next_pk"], start_offset.get("next_rk", ""))
         else:
-            if watermark and parse_datetime(watermark) >= self._init_time:
+            cap = self._window_cap()
+            if watermark and parse_datetime(watermark) >= cap:
                 return iter([]), start_offset
-            window_end = self._init_time.isoformat()
-            continuation = None
+            window_end = cap.isoformat()
+            filter_expr = build_filter(window_end)
 
-        lookback = timedelta(seconds=_int_option(table_options, "cursor_lookback_seconds", 60))
-        clauses = [f"Timestamp lt {odata_datetime(parse_datetime(window_end))}"]
-        if watermark:
-            clauses.append(f"Timestamp ge {odata_datetime(parse_datetime(watermark) - lookback)}")
-        if table_options.get("filter"):
-            clauses.append(f"({table_options['filter']})")
-        if extra_filter:
-            clauses.append(f"({extra_filter})")
-        filter_expr = " and ".join(clauses)
-
-        max_records = _int_option(table_options, "max_records_per_batch", 10000)
-        page_size = _int_option(table_options, "page_size", MAX_PAGE_SIZE)
+        max_records = _positive_int_option(table_options, "max_records_per_batch", 10000)
+        page_size = _positive_int_option(table_options, "page_size", MAX_PAGE_SIZE)
         records: list[dict] = []
         next_token = None
         for entities, next_token in self._client.query_pages(
@@ -265,6 +346,7 @@ class AzureTableStorageLakeflowConnect(LakeflowConnect):
                 "window_end": window_end,
                 "next_pk": next_token[0],
                 "next_rk": next_token[1],
+                "query": self._fingerprint(filter_expr),
             }
         else:
             end_offset = {"watermark": window_end}

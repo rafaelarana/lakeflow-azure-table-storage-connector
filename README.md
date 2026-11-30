@@ -17,7 +17,7 @@ Catalog, with one destination table per source table.
 - Retries with backoff on throttling (429/503, honours `Retry-After`). The only dependency is
   `requests`.
 
-> **Status:** community connector, v0.1.0. It is **not an official Databricks product** and comes
+> **Status:** community connector, v0.1.1. It is **not an official Databricks product** and comes
 > with no support SLA. It was validated end to end on Azure Databricks: a managed ingestion
 > pipeline produced row counts that matched the source for every table. It's planned for
 > contribution to the upstream `databrickslabs/lakeflow-community-connectors` repo.
@@ -35,7 +35,7 @@ src/databricks/labs/community_connector/
 tests/unit/sources/azure_table_storage/     # unit tests (offline, simulate mode)
 wheelhouse/
   _framework/          lakeflow_community_connectors-0.1.0-py3-none-any.whl   (upstream framework)
-  azure_table_storage/ lakeflow_community_connectors_azure_table_storage-0.1.0-py3-none-any.whl
+  azure_table_storage/ lakeflow_community_connectors_azure_table_storage-0.1.1-py3-none-any.whl
 examples/pipeline_spec.yaml
 ```
 
@@ -77,7 +77,7 @@ databricks schemas create <schema> <catalog>
 community-connector create_pipeline azure_table_storage my_azure_tables_ingest \
   -ps examples/pipeline_spec.yaml -c <catalog> -t <schema> \
   -p wheelhouse/_framework/lakeflow_community_connectors-0.1.0-py3-none-any.whl \
-  -p wheelhouse/azure_table_storage/lakeflow_community_connectors_azure_table_storage-0.1.0-py3-none-any.whl
+  -p wheelhouse/azure_table_storage/lakeflow_community_connectors_azure_table_storage-0.1.1-py3-none-any.whl
 
 # 6. Run, inspect, change tables
 community-connector run_pipeline  my_azure_tables_ingest      # add --full-refresh to reload
@@ -98,7 +98,7 @@ from a file or a secrets manager into an environment variable.
 |---|---|---|
 | `snapshot` (default) | Inserts, updates **and hard deletes** | Full scan every run |
 | `cdc` | Inserts and updates since last run (by `Timestamp`) | Server-side scan, only changed rows transferred |
-| `cdc_with_deletes` | `cdc` + rows flagged by `soft_delete_property` are removed | As `cdc` |
+| `cdc_with_deletes` | `cdc` + rows flagged by `soft_delete_property` (`true`, `1`, `"true"`/`"1"`) are removed | As `cdc` |
 
 Azure Table Storage has no change feed, so a hard delete leaves no trace for incremental modes.
 Use `snapshot` where hard deletes matter, schedule a periodic full refresh, or have writers

@@ -30,6 +30,7 @@ Common parameters (all authentication methods):
 | `ingestion_modes` | string | No | JSON object mapping tables to `snapshot`, `cdc` or `cdc_with_deletes`. Takes precedence over the table-level `ingestion_mode` option. Use it when your pipeline runtime does not pass per-table options to the metadata call. | `{"Events": "cdc"}` |
 | `max_retries` | string | No | Retries for throttling (429/503) and transient errors, with exponential backoff that honours `Retry-After`. Default `6`. | `6` |
 | `cursor_safety_lag_seconds` | string | No | Incremental reads stop at trigger start minus this lag, to absorb clock skew. Default `5`. | `5` |
+| `cursor_refresh_seconds` | string | No | **Continuous / processingTime pipelines only.** The incremental upper bound is fixed when the reader starts, which is right for triggered runs. With a long-lived reader, set this so the bound moves to now − lag once the current one is fully read and at least this many seconds have passed. Default `0` (fixed). Keep `0` for triggered pipelines so they terminate. | `60` |
 | `externalOptionsAllowList` | string | **Yes** | Must be set to the list below so the table options reach the connector. | see below |
 
 Authentication, choose **one**:
@@ -96,7 +97,7 @@ Set per table with `ingestion_mode` (or on the connection with `ingestion_modes`
 |---|---|---|
 | `snapshot` (default) | Inserts, updates **and hard deletes** (the full table is compared every run). | Full scan every run. |
 | `cdc` | Inserts and updates since the last run, by `Timestamp`. | Still a server-side scan (`Timestamp` is not indexed), but only changed rows are transferred and merged. |
-| `cdc_with_deletes` | `cdc` plus deletes flagged by a boolean soft-delete property (`soft_delete_property`, e.g. `IsDeleted`). Rows with the flag set are removed from the target. | As `cdc`. |
+| `cdc_with_deletes` | `cdc` plus deletes flagged by a soft-delete property (`soft_delete_property`, e.g. `IsDeleted`). A row is deleted when the property is boolean `true`, the integer `1` (Int32/Int64) or the string `"true"`/`"True"`/`"TRUE"`/`"1"`. Flagged rows are removed from the target. | As `cdc`. |
 
 **Hard deletes.** Table Storage has no change feed: an entity deleted with *Delete Entity* leaves no
 trace, so `cdc` and `cdc_with_deletes` never see it. Use `snapshot` for tables where hard deletes
@@ -131,12 +132,12 @@ These are set inside the `table_configuration` map alongside any source-specific
 | Option | Default | Description |
 |---|---|---|
 | `ingestion_mode` | `snapshot` | `snapshot`, `cdc` or `cdc_with_deletes`. |
-| `soft_delete_property` | none | Boolean property marking soft-deleted entities. Required for `cdc_with_deletes`; with `snapshot` it excludes flagged rows. |
+| `soft_delete_property` | none | Property marking soft-deleted entities (boolean `true`, `1`, or `"true"`/`"1"`; see `cdc_with_deletes`). Required for `cdc_with_deletes`; with `snapshot` it excludes flagged rows. |
 | `filter` | none | OData `$filter` pushed to the service, e.g. `PartitionKey eq 'ES'`. Also scopes schema inference. |
-| `schema_sample_size` | `1000` | Entities sampled to infer the schema. |
+| `schema_sample_size` | `1000` | Entities sampled to infer the schema. `0` skips inference: only the system columns and `_raw_properties`. |
 | `include_raw_properties` | `true` | Add the `_raw_properties` JSON column. |
 | `max_records_per_batch` | `10000` | Upper bound (page granularity) of rows per micro-batch for incremental reads. |
-| `page_size` | `1000` | Entities per request (`$top`, max 1000). |
+| `page_size` | `1000` | Entities per request (`$top`, 1–1000). |
 | `cursor_lookback_seconds` | `60` | Incremental reads re-read this slice before the last watermark, to catch late-visible writes. Replays are idempotent. |
 
 ## Data Type Mapping
@@ -226,7 +227,8 @@ using the selected source connector code.
 | `HTTP 403: AuthorizationPermissionMismatch` | The service principal lacks **Storage Table Data Reader** on the account, or the role has not propagated yet. |
 | `HTTP 404: TableNotFound` | Table name is case-sensitive; check `tables` and `source_table`. |
 | `request failed after retries` | Network path blocked (firewall, private endpoint DNS) or sustained throttling. Check the storage account networking rules for Databricks egress. |
-| A column is always null | The property changed type after the schema sample; the value is in `_raw_properties`. Raise `schema_sample_size` and full-refresh, or read it from the JSON. |
+| `HTTP 401` mentioning an expired token | A service-principal read outlived the Entra token (~60–90 min), which the UC connection injects once per reader. Restart the update or lower `max_records_per_batch`. If `tenant_id`/`client_id`/`client_secret` reach the connector, it re-mints the token once by itself. |
+| A column is always null | The property changed to an incompatible type after the schema sample (e.g. a number in a boolean column); the value is in `_raw_properties`. Raise `schema_sample_size` and full-refresh, or read it from the JSON. |
 | Deleted rows still in the target | Hard deletes in a `cdc` table. Use `snapshot`, soft deletes, or a full refresh. |
 
 ## References

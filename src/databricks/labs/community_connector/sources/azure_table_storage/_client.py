@@ -4,7 +4,10 @@ Uses only ``requests`` (available on every Databricks runtime) so the connector 
 extra dependencies on executors. Supports three credentials, in priority order:
 
 * ``access_token`` – Entra ID bearer token, injected by a UC COMMUNITY connection with
-  ``community_oauth_flow=m2m`` (scope ``https://storage.azure.com/.default``)
+  ``community_oauth_flow=m2m`` (scope ``https://storage.azure.com/.default``). The token is fixed
+  for the life of the client. If ``tenant_id`` / ``client_id`` / ``client_secret`` are also present,
+  an expired token (HTTP 401) is re-minted once with the client-credentials flow; otherwise the 401
+  is raised with an explanation.
 * ``sas_token``    – account or table SAS (``sv=...&sig=...``)
 * ``account_key``  – Shared Key Lite signing
 """
@@ -25,7 +28,7 @@ import requests
 from requests.exceptions import RequestException
 
 API_VERSION = "2020-12-06"
-USER_AGENT = "lakeflow-community-connector-azure-table-storage/0.1.0"
+USER_AGENT = "lakeflow-community-connector-azure-table-storage/0.1.1"
 MAX_PAGE_SIZE = 1000
 RETRIABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
@@ -52,6 +55,9 @@ class TableServiceClient:
         endpoint: str | None = None,
         max_retries: int = 6,
         timeout_seconds: float = 60.0,
+        tenant_id: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
     ):
         if not account_name:
             raise ValueError("Connection option 'account_name' is required")
@@ -67,6 +73,11 @@ class TableServiceClient:
         self.endpoint = (endpoint or f"https://{account_name}.table.core.windows.net").rstrip("/")
         self.max_retries = max_retries
         self.timeout_seconds = timeout_seconds
+        self._sp = (
+            (tenant_id, client_id, client_secret)
+            if (tenant_id and client_id and client_secret)
+            else None
+        )
         self._session = None
 
     def __getstate__(self):
@@ -109,6 +120,28 @@ class TableServiceClient:
             headers["Authorization"] = self.shared_key_lite(url, x_ms_date)
         return headers
 
+    def _refresh_access_token(self) -> bool:
+        """Mint a new Entra token (client-credentials flow). False if not configured."""
+        if not self._sp:
+            return False
+        tenant, client, secret = self._sp
+        resp = self.session.post(
+            f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client,
+                "client_secret": secret,
+                "scope": "https://storage.azure.com/.default",
+            },
+            timeout=(10, self.timeout_seconds),
+        )
+        if resp.status_code >= 300:
+            raise TableServiceError(
+                resp.status_code, f"Entra token refresh failed: {resp.text[:300]}"
+            )
+        self.access_token = resp.json()["access_token"]
+        return True
+
     # -- transport ------------------------------------------------------------
 
     def _get(self, path: str, params: dict[str, str], metadata: str = "fullmetadata"):
@@ -119,6 +152,7 @@ class TableServiceClient:
         full_url = f"{url}?{query}" if query else url
 
         delay = 1.0
+        refreshed = False
         for attempt in range(self.max_retries + 1):
             try:
                 resp = self.session.get(
@@ -134,6 +168,18 @@ class TableServiceClient:
                 continue
             if resp.status_code < 300:
                 return resp
+            if resp.status_code == 401 and self.access_token:
+                if not refreshed and self._refresh_access_token():
+                    refreshed = True
+                    continue
+                raise TableServiceError(
+                    401,
+                    f"{self._error_message(resp)} (the Entra access token was rejected, "
+                    "typically because it expired during a long read; the token injected by "
+                    "the UC connection is fixed for the life of the reader. Restart the "
+                    "update, lower max_records_per_batch, or provide tenant_id/client_id/"
+                    "client_secret so the connector can re-mint it)",
+                )
             if resp.status_code in RETRIABLE_STATUS and attempt < self.max_retries:
                 retry_after = resp.headers.get("Retry-After")
                 wait = float(retry_after) if retry_after and retry_after.isdigit() else delay
@@ -174,6 +220,8 @@ class TableServiceClient:
         """Yield ``(entities, next_continuation)`` per page. ``next_continuation`` is None on the
         last page. Continuation tokens are (NextPartitionKey, NextRowKey) and are stable, so they
         can be checkpointed in a streaming offset."""
+        if page_size is None or int(page_size) < 1:
+            raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
         params: dict[str, str] = {"$top": str(min(page_size, MAX_PAGE_SIZE))}
         if filter_expr:
             params["$filter"] = filter_expr
@@ -197,11 +245,16 @@ class TableServiceClient:
     def query(
         self, table: str, filter_expr: str | None = None, limit: int | None = None
     ) -> Iterator[dict]:
+        """Yield entities; ``limit=None`` = all, ``limit=0`` = none (no request is sent)."""
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be >= 0 or None, got {limit!r}")
+        if limit == 0:
+            return
         seen = 0
-        page_size = min(limit, MAX_PAGE_SIZE) if limit else MAX_PAGE_SIZE
+        page_size = min(limit, MAX_PAGE_SIZE) if limit is not None else MAX_PAGE_SIZE
         for entities, _ in self.query_pages(table, filter_expr, page_size=page_size):
             for e in entities:
                 yield e
                 seen += 1
-                if limit and seen >= limit:
+                if limit is not None and seen >= limit:
                     return

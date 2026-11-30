@@ -606,7 +606,7 @@ def register_lakeflow_source(spark):
     ########################################################
 
     API_VERSION = "2020-12-06"
-    USER_AGENT = "lakeflow-community-connector-azure-table-storage/0.1.0"
+    USER_AGENT = "lakeflow-community-connector-azure-table-storage/0.1.1"
     MAX_PAGE_SIZE = 1000
     RETRIABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
@@ -633,6 +633,9 @@ def register_lakeflow_source(spark):
             endpoint: str | None = None,
             max_retries: int = 6,
             timeout_seconds: float = 60.0,
+            tenant_id: str | None = None,
+            client_id: str | None = None,
+            client_secret: str | None = None,
         ):
             if not account_name:
                 raise ValueError("Connection option 'account_name' is required")
@@ -648,6 +651,11 @@ def register_lakeflow_source(spark):
             self.endpoint = (endpoint or f"https://{account_name}.table.core.windows.net").rstrip("/")
             self.max_retries = max_retries
             self.timeout_seconds = timeout_seconds
+            self._sp = (
+                (tenant_id, client_id, client_secret)
+                if (tenant_id and client_id and client_secret)
+                else None
+            )
             self._session = None
 
         def __getstate__(self):
@@ -690,6 +698,28 @@ def register_lakeflow_source(spark):
                 headers["Authorization"] = self.shared_key_lite(url, x_ms_date)
             return headers
 
+        def _refresh_access_token(self) -> bool:
+            """Mint a new Entra token (client-credentials flow). False if not configured."""
+            if not self._sp:
+                return False
+            tenant, client, secret = self._sp
+            resp = self.session.post(
+                f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": client,
+                    "client_secret": secret,
+                    "scope": "https://storage.azure.com/.default",
+                },
+                timeout=(10, self.timeout_seconds),
+            )
+            if resp.status_code >= 300:
+                raise TableServiceError(
+                    resp.status_code, f"Entra token refresh failed: {resp.text[:300]}"
+                )
+            self.access_token = resp.json()["access_token"]
+            return True
+
         # -- transport ------------------------------------------------------------
 
         def _get(self, path: str, params: dict[str, str], metadata: str = "fullmetadata"):
@@ -700,6 +730,7 @@ def register_lakeflow_source(spark):
             full_url = f"{url}?{query}" if query else url
 
             delay = 1.0
+            refreshed = False
             for attempt in range(self.max_retries + 1):
                 try:
                     resp = self.session.get(
@@ -715,6 +746,18 @@ def register_lakeflow_source(spark):
                     continue
                 if resp.status_code < 300:
                     return resp
+                if resp.status_code == 401 and self.access_token:
+                    if not refreshed and self._refresh_access_token():
+                        refreshed = True
+                        continue
+                    raise TableServiceError(
+                        401,
+                        f"{self._error_message(resp)} (the Entra access token was rejected, "
+                        "typically because it expired during a long read; the token injected by "
+                        "the UC connection is fixed for the life of the reader. Restart the "
+                        "update, lower max_records_per_batch, or provide tenant_id/client_id/"
+                        "client_secret so the connector can re-mint it)",
+                    )
                 if resp.status_code in RETRIABLE_STATUS and attempt < self.max_retries:
                     retry_after = resp.headers.get("Retry-After")
                     wait = float(retry_after) if retry_after and retry_after.isdigit() else delay
@@ -755,6 +798,8 @@ def register_lakeflow_source(spark):
             """Yield ``(entities, next_continuation)`` per page. ``next_continuation`` is None on the
             last page. Continuation tokens are (NextPartitionKey, NextRowKey) and are stable, so they
             can be checkpointed in a streaming offset."""
+            if page_size is None or int(page_size) < 1:
+                raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
             params: dict[str, str] = {"$top": str(min(page_size, MAX_PAGE_SIZE))}
             if filter_expr:
                 params["$filter"] = filter_expr
@@ -778,13 +823,18 @@ def register_lakeflow_source(spark):
         def query(
             self, table: str, filter_expr: str | None = None, limit: int | None = None
         ) -> Iterator[dict]:
+            """Yield entities; ``limit=None`` = all, ``limit=0`` = none (no request is sent)."""
+            if limit is not None and limit < 0:
+                raise ValueError(f"limit must be >= 0 or None, got {limit!r}")
+            if limit == 0:
+                return
             seen = 0
-            page_size = min(limit, MAX_PAGE_SIZE) if limit else MAX_PAGE_SIZE
+            page_size = min(limit, MAX_PAGE_SIZE) if limit is not None else MAX_PAGE_SIZE
             for entities, _ in self.query_pages(table, filter_expr, page_size=page_size):
                 for e in entities:
                     yield e
                     seen += 1
-                    if limit and seen >= limit:
+                    if limit is not None and seen >= limit:
                         return
 
 
@@ -807,6 +857,9 @@ def register_lakeflow_source(spark):
         "Edm.Binary": BinaryType(),
     }
     _NUMERIC_RANK = {"Edm.Int32": 0, "Edm.Int64": 1, "Edm.Double": 2}
+    # Column names the connector owns. A user property with one of these names (any case) gets no typed
+    # column; its value survives only in ``_raw_properties``.
+    RESERVED_COLUMNS = frozenset(n.lower() for n in (*SYSTEM_PROPERTIES, ETAG_COLUMN, RAW_COLUMN))
 
 
     def property_type(entity: dict, name: str) -> str:
@@ -839,6 +892,14 @@ def register_lakeflow_source(spark):
         return "Edm.String"
 
 
+    def fits(column_edm: str, value_edm: str) -> bool:
+        """True if a ``value_edm`` value fits a column inferred as ``column_edm``.
+
+        It fits when the widened type maps to the same Spark type, e.g. Int64 into an
+        Int32-inferred LongType column, or String into a Guid-inferred StringType column."""
+        return _EDM_TO_SPARK[widen(column_edm, value_edm)] == _EDM_TO_SPARK[column_edm]
+
+
     def infer_property_types(entities) -> dict[str, str]:
         types: dict[str, str] = {}
         lowered: dict[str, str] = {}
@@ -846,6 +907,8 @@ def register_lakeflow_source(spark):
             for name in user_properties(e):
                 # Delta column names are case-insensitive; Table property names are not.
                 # Keep the first spelling; case-variants survive only in _raw_properties.
+                if name.lower() in RESERVED_COLUMNS:
+                    continue
                 first = lowered.setdefault(name.lower(), name)
                 if first != name:
                     continue
@@ -860,9 +923,8 @@ def register_lakeflow_source(spark):
             StructField("Timestamp", TimestampType(), True),
             StructField(ETAG_COLUMN, StringType(), True),
         ]
-        reserved = {f.name.lower() for f in fields} | {RAW_COLUMN}
         for name in sorted(property_types):
-            if name.lower() in reserved:
+            if name.lower() in RESERVED_COLUMNS:
                 continue
             fields.append(StructField(name, _EDM_TO_SPARK[property_types[name]], True))
         if include_raw:
@@ -910,11 +972,15 @@ def register_lakeflow_source(spark):
                 value = normalize_datetime(value)
             raw[name] = value
             column_edm = column_types.get(name)
-            if column_edm is None:
+            if column_edm is None or name.lower() in RESERVED_COLUMNS:
                 continue
-            if edm is None or widen(column_edm, edm) == column_edm:
-                if column_edm == "Edm.String" and isinstance(value, bool):
-                    value = "true" if value else "false"
+            if edm is None or fits(column_edm, edm):
+                if (
+                    _EDM_TO_SPARK[column_edm] == StringType()
+                    and value is not None
+                    and not isinstance(value, str)
+                ):
+                    value = ("true" if value else "false") if isinstance(value, bool) else str(value)
                 record[name] = value
             else:
                 record[name] = None
@@ -930,6 +996,30 @@ def register_lakeflow_source(spark):
     INGESTION_MODES = ("snapshot", "cdc", "cdc_with_deletes")
     PRIMARY_KEYS = ["PartitionKey", "RowKey"]
     CURSOR_FIELD = "Timestamp"
+
+
+    # Soft-delete flag values treated as "deleted". Must match _soft_delete_filter() exactly.
+    _DELETED_STRINGS = ("true", "True", "TRUE", "1")
+
+
+    def _is_soft_deleted(value) -> bool:
+        """``value`` is the JSON value of the property (Edm.Int64 arrives as a string, e.g. "1")."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value == 1
+        return isinstance(value, str) and value in _DELETED_STRINGS
+
+
+    def _soft_delete_filter(prop: str) -> str:
+        """OData filter selecting exactly the rows _is_soft_deleted() flags.
+
+        The Table service compares a property only with a literal of its own type, so
+        the typed alternatives don't interfere with each other."""
+        alts = [f"{prop} eq true", f"{prop} eq 1", f"{prop} eq 1L"] + [
+            f"{prop} eq '{v}'" for v in _DELETED_STRINGS
+        ]
+        return " or ".join(alts)
 
 
     def _truthy(value) -> bool:
@@ -948,6 +1038,13 @@ def register_lakeflow_source(spark):
             raise ValueError(f"Option '{name}' must be an integer, got {raw!r}") from exc
 
 
+    def _positive_int_option(options: dict[str, str], name: str, default: int, minimum: int = 1) -> int:
+        value = _int_option(options, name, default)
+        if value < minimum:
+            raise ValueError(f"Option '{name}' must be >= {minimum}, got {value}")
+        return value
+
+
     class AzureTableStorageLakeflowConnect(LakeflowConnect):
         """Read-only connector for the Azure Table service (Storage accounts)."""
 
@@ -959,7 +1056,10 @@ def register_lakeflow_source(spark):
                 sas_token=options.get("sas_token"),
                 access_token=options.get("access_token"),
                 endpoint=options.get("endpoint"),
-                max_retries=_int_option(options, "max_retries", 6),
+                max_retries=_positive_int_option(options, "max_retries", 6, minimum=0),
+                tenant_id=options.get("tenant_id"),
+                client_id=options.get("client_id"),
+                client_secret=options.get("client_secret"),
             )
             configured = options.get("tables") or ""
             self._configured_tables = [t.strip() for t in configured.split(",") if t.strip()]
@@ -978,8 +1078,17 @@ def register_lakeflow_source(spark):
             # instance (one trigger). Rows committed after it are picked up by the next
             # trigger. The safety lag absorbs clock skew between the driver and the
             # storage front-end, which stamps ``Timestamp``.
-            lag = _int_option(options, "cursor_safety_lag_seconds", 5)
-            self._init_time = datetime.now(timezone.utc) - timedelta(seconds=lag)
+            #
+            # With a continuous / processingTime trigger the same instance serves every
+            # micro-batch, so a fixed cap would freeze ingestion after the first window.
+            # ``cursor_refresh_seconds`` (connection option, default 0 = fixed cap, right
+            # for triggered / availableNow runs) moves the cap forward to now − lag once
+            # the current cap has been fully read and at least that many seconds passed.
+            self._lag = timedelta(
+                seconds=_positive_int_option(options, "cursor_safety_lag_seconds", 5, minimum=0)
+            )
+            self._refresh = _positive_int_option(options, "cursor_refresh_seconds", 0, minimum=0)
+            self._init_time = datetime.now(timezone.utc) - self._lag
 
         # -- discovery -------------------------------------------------------------
 
@@ -993,18 +1102,19 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"Table '{table_name}' is not available. Tables: {self.list_tables()}")
 
         def _mode(self, table_name: str, table_options: dict[str, str]) -> str:
-            mode = (
-                (self._table_modes.get(table_name) or table_options.get("ingestion_mode") or "snapshot")
-                .strip()
-                .lower()
-            )
+            raw = self._table_modes.get(table_name) or table_options.get("ingestion_mode") or "snapshot"
+            if not isinstance(raw, str):
+                raise ValueError(
+                    f"ingestion_mode for '{table_name}' must be one of {INGESTION_MODES}, got {raw!r}"
+                )
+            mode = raw.strip().lower()
             if mode not in INGESTION_MODES:
                 raise ValueError(f"ingestion_mode must be one of {INGESTION_MODES}, got '{mode}'")
             return mode
 
         def _property_types(self, table_name: str, table_options: dict[str, str]) -> dict[str, str]:
             user_filter = table_options.get("filter") or None
-            sample = _int_option(table_options, "schema_sample_size", 1000)
+            sample = _positive_int_option(table_options, "schema_sample_size", 1000, minimum=0)
             key = (table_name, user_filter, sample)
             if key not in self._types_cache:
                 entities = self._client.query(table_name, user_filter, limit=sample)
@@ -1048,11 +1158,11 @@ def register_lakeflow_source(spark):
                 # soft-deleted rows are delivered as ordinary rows.
                 if mode == "cdc" or not soft_delete:
                     return True
-                return not _truthy(entity.get(soft_delete, False))
+                return not _is_soft_deleted(entity.get(soft_delete))
 
             if mode == "snapshot":
                 user_filter = table_options.get("filter") or None
-                page_size = _int_option(table_options, "page_size", MAX_PAGE_SIZE)
+                page_size = _positive_int_option(table_options, "page_size", MAX_PAGE_SIZE)
 
                 def snapshot() -> Iterator[dict]:
                     pages = self._client.query_pages(table_name, user_filter, page_size=page_size)
@@ -1083,8 +1193,22 @@ def register_lakeflow_source(spark):
                 table_options,
                 keep=lambda e: True,
                 convert=convert,
-                extra_filter=f"{soft_delete} eq true",
+                extra_filter=_soft_delete_filter(soft_delete),
             )
+
+        def _window_cap(self) -> datetime:
+            """Upper bound of a new incremental window (see __init__).
+
+            Fixed unless ``cursor_refresh_seconds`` > 0."""
+            if self._refresh:
+                now_cap = datetime.now(timezone.utc) - self._lag
+                if (now_cap - self._init_time).total_seconds() >= self._refresh:
+                    self._init_time = now_cap
+            return self._init_time
+
+        @staticmethod
+        def _fingerprint(filter_expr: str) -> str:
+            return hashlib.sha256(filter_expr.encode("utf-8")).hexdigest()[:16]
 
         def _read_window(  # pylint: disable=too-many-arguments,too-many-positional-arguments
             self, table_name, start_offset, table_options, keep, convert, extra_filter
@@ -1101,7 +1225,11 @@ def register_lakeflow_source(spark):
             Timestamp, so a window can only be committed once fully read; the
             continuation token makes partial progress safe and lets
             ``max_records_per_batch`` bound every micro-batch. The window filter is
-            rebuilt from the offset, so a continuation always resumes the same query.
+            rebuilt from the offset plus the current options; a mid-window offset
+            carries a fingerprint of that query, and if the options changed since
+            (``filter``, ``cursor_lookback_seconds``) the continuation token is
+            discarded and the window is re-read from its start instead of resuming a
+            different query.
             ``cursor_lookback_seconds`` re-reads a slice before the watermark to
             tolerate commits that become visible late; replays are idempotent
             because the target is keyed by (PartitionKey, RowKey) and sequenced by
@@ -1109,27 +1237,41 @@ def register_lakeflow_source(spark):
             """
             start_offset = start_offset or {}
             watermark = start_offset.get("watermark")
+            lookback = timedelta(
+                seconds=_positive_int_option(table_options, "cursor_lookback_seconds", 60, minimum=0)
+            )
+
+            def build_filter(window_end: str) -> str:
+                clauses = [f"Timestamp lt {odata_datetime(parse_datetime(window_end))}"]
+                if watermark:
+                    clauses.append(
+                        f"Timestamp ge {odata_datetime(parse_datetime(watermark) - lookback)}"
+                    )
+                if table_options.get("filter"):
+                    clauses.append(f"({table_options['filter']})")
+                if extra_filter:
+                    clauses.append(f"({extra_filter})")
+                return " and ".join(clauses)
+
+            continuation = None
             if "next_pk" in start_offset:
                 window_end = start_offset["window_end"]
-                continuation = (start_offset["next_pk"], start_offset.get("next_rk", ""))
+                filter_expr = build_filter(window_end)
+                # Offsets written before the fingerprint existed carry no "query":
+                # resume them as before.
+                if start_offset.get("query", self._fingerprint(filter_expr)) == self._fingerprint(
+                    filter_expr
+                ):
+                    continuation = (start_offset["next_pk"], start_offset.get("next_rk", ""))
             else:
-                if watermark and parse_datetime(watermark) >= self._init_time:
+                cap = self._window_cap()
+                if watermark and parse_datetime(watermark) >= cap:
                     return iter([]), start_offset
-                window_end = self._init_time.isoformat()
-                continuation = None
+                window_end = cap.isoformat()
+                filter_expr = build_filter(window_end)
 
-            lookback = timedelta(seconds=_int_option(table_options, "cursor_lookback_seconds", 60))
-            clauses = [f"Timestamp lt {odata_datetime(parse_datetime(window_end))}"]
-            if watermark:
-                clauses.append(f"Timestamp ge {odata_datetime(parse_datetime(watermark) - lookback)}")
-            if table_options.get("filter"):
-                clauses.append(f"({table_options['filter']})")
-            if extra_filter:
-                clauses.append(f"({extra_filter})")
-            filter_expr = " and ".join(clauses)
-
-            max_records = _int_option(table_options, "max_records_per_batch", 10000)
-            page_size = _int_option(table_options, "page_size", MAX_PAGE_SIZE)
+            max_records = _positive_int_option(table_options, "max_records_per_batch", 10000)
+            page_size = _positive_int_option(table_options, "page_size", MAX_PAGE_SIZE)
             records: list[dict] = []
             next_token = None
             for entities, next_token in self._client.query_pages(
@@ -1145,6 +1287,7 @@ def register_lakeflow_source(spark):
                     "window_end": window_end,
                     "next_pk": next_token[0],
                     "next_rk": next_token[1],
+                    "query": self._fingerprint(filter_expr),
                 }
             else:
                 end_offset = {"watermark": window_end}

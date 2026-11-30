@@ -38,6 +38,9 @@ _EDM_TO_SPARK: dict[str, DataType] = {
     "Edm.Binary": BinaryType(),
 }
 _NUMERIC_RANK = {"Edm.Int32": 0, "Edm.Int64": 1, "Edm.Double": 2}
+# Column names the connector owns. A user property with one of these names (any case) gets no typed
+# column; its value survives only in ``_raw_properties``.
+RESERVED_COLUMNS = frozenset(n.lower() for n in (*SYSTEM_PROPERTIES, ETAG_COLUMN, RAW_COLUMN))
 
 
 def property_type(entity: dict, name: str) -> str:
@@ -70,6 +73,14 @@ def widen(a: str | None, b: str) -> str:
     return "Edm.String"
 
 
+def fits(column_edm: str, value_edm: str) -> bool:
+    """True if a ``value_edm`` value fits a column inferred as ``column_edm``.
+
+    It fits when the widened type maps to the same Spark type, e.g. Int64 into an
+    Int32-inferred LongType column, or String into a Guid-inferred StringType column."""
+    return _EDM_TO_SPARK[widen(column_edm, value_edm)] == _EDM_TO_SPARK[column_edm]
+
+
 def infer_property_types(entities) -> dict[str, str]:
     types: dict[str, str] = {}
     lowered: dict[str, str] = {}
@@ -77,6 +88,8 @@ def infer_property_types(entities) -> dict[str, str]:
         for name in user_properties(e):
             # Delta column names are case-insensitive; Table property names are not.
             # Keep the first spelling; case-variants survive only in _raw_properties.
+            if name.lower() in RESERVED_COLUMNS:
+                continue
             first = lowered.setdefault(name.lower(), name)
             if first != name:
                 continue
@@ -91,9 +104,8 @@ def build_schema(property_types: dict[str, str], include_raw: bool = True) -> St
         StructField("Timestamp", TimestampType(), True),
         StructField(ETAG_COLUMN, StringType(), True),
     ]
-    reserved = {f.name.lower() for f in fields} | {RAW_COLUMN}
     for name in sorted(property_types):
-        if name.lower() in reserved:
+        if name.lower() in RESERVED_COLUMNS:
             continue
         fields.append(StructField(name, _EDM_TO_SPARK[property_types[name]], True))
     if include_raw:
@@ -141,11 +153,15 @@ def to_record(entity: dict, column_types: dict[str, str], include_raw: bool = Tr
             value = normalize_datetime(value)
         raw[name] = value
         column_edm = column_types.get(name)
-        if column_edm is None:
+        if column_edm is None or name.lower() in RESERVED_COLUMNS:
             continue
-        if edm is None or widen(column_edm, edm) == column_edm:
-            if column_edm == "Edm.String" and isinstance(value, bool):
-                value = "true" if value else "false"
+        if edm is None or fits(column_edm, edm):
+            if (
+                _EDM_TO_SPARK[column_edm] == StringType()
+                and value is not None
+                and not isinstance(value, str)
+            ):
+                value = ("true" if value else "false") if isinstance(value, bool) else str(value)
             record[name] = value
         else:
             record[name] = None

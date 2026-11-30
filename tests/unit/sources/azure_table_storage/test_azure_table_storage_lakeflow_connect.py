@@ -310,3 +310,177 @@ def test_client_is_picklable_for_executors():
     _ = client.session
     clone = pickle.loads(pickle.dumps(client))
     assert clone._session is None and clone.account_name == "a"  # pylint: disable=protected-access
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the 2026-11-30 review fixes
+# ---------------------------------------------------------------------------
+
+
+def test_drift_into_same_spark_type_is_kept():
+    from databricks.labs.community_connector.sources.azure_table_storage._schema import to_record
+
+    base = {"PartitionKey": "p", "RowKey": "r", "Timestamp": "2026-01-01T00:00:00Z"}
+    big = {**base, "Qty": "5000000000", "Qty@odata.type": "Edm.Int64"}
+    assert to_record(big, {"Qty": "Edm.Int32"})["Qty"] == "5000000000"  # LongType holds it
+    s = {**base, "Id": "not-a-guid"}
+    assert to_record(s, {"Id": "Edm.Guid"})["Id"] == "not-a-guid"  # Guid column is StringType
+    dbl = {**base, "Qty": 1.5}
+    assert to_record(dbl, {"Qty": "Edm.Int64"})["Qty"] is None  # Double doesn't fit LongType
+    n = {**base, "Name": 42}
+    assert to_record(n, {"Name": "Edm.String"})["Name"] == "42"  # stringified for StringType
+
+
+def test_reserved_user_property_does_not_overwrite_system_columns():
+    from databricks.labs.community_connector.sources.azure_table_storage._schema import (
+        build_schema,
+        infer_property_types,
+        to_record,
+    )
+
+    e = {
+        "PartitionKey": "p",
+        "RowKey": "r",
+        "Timestamp": "2026-01-01T00:00:00Z",
+        "odata.etag": 'W/"sys"',
+        "_etag": "user",
+        "_Raw_Properties": "x",
+        "Name": "a",
+    }
+    types = infer_property_types([e])
+    assert set(types) == {"Name"}
+    names = [f.name for f in build_schema(types).fields]
+    assert names.count("_etag") == 1
+    rec = to_record(e, {**types, "_etag": "Edm.String"})
+    assert rec["_etag"] == 'W/"sys"'
+    assert json.loads(rec["_raw_properties"])["_etag"] == "user"
+
+
+def test_soft_delete_filter_matches_exactly_the_dropped_rows():
+    from databricks.labs.community_connector.source_simulator.specs.azure_table_storage.handlers import (  # noqa: E501
+        table_service,
+    )
+
+    _parse_filter = table_service._parse_filter  # pylint: disable=protected-access
+    from databricks.labs.community_connector.sources.azure_table_storage import (
+        azure_table_storage as ats,
+    )
+
+    _is_soft_deleted = ats._is_soft_deleted  # pylint: disable=protected-access
+    _soft_delete_filter = ats._soft_delete_filter  # pylint: disable=protected-access
+
+    flags = [True, False, 1, 0, 2, "true", "True", "TRUE", "1", "yes", "false", "0", None]
+    ents = [{"IsDeleted": v} for v in flags]
+    ents.append({"IsDeleted": "1", "IsDeleted@odata.type": "Edm.Int64"})
+    ents.append({"IsDeleted": "2", "IsDeleted@odata.type": "Edm.Int64"})
+    pred = _parse_filter(_soft_delete_filter("IsDeleted"))
+    for e in ents:
+        assert pred(e) == _is_soft_deleted(e.get("IsDeleted")), e
+
+
+def test_cursor_refresh_lets_a_long_lived_instance_see_new_windows(simulator):  # pylint: disable=unused-argument
+    from datetime import timedelta
+
+    opts = {**TABLE_CONFIGS["Events"], "cursor_lookback_seconds": "0"}
+    fixed = _connector()
+    _, _, final = _drain(fixed, "Events", opts)
+    fixed._init_time -= timedelta(hours=1)  # simulate an instance created an hour ago  # pylint: disable=protected-access
+    rows, new = fixed.read_table("Events", final, opts)
+    assert list(rows) == [] and new == final  # default: fixed cap (triggered runs terminate)
+
+    rolling = _connector(cursor_refresh_seconds="60")
+    _, _, final = _drain(rolling, "Events", opts)
+    rolling._init_time -= timedelta(hours=1)  # pylint: disable=protected-access
+    final = {"watermark": rolling._init_time.isoformat()}  # pylint: disable=protected-access
+    _, new = rolling.read_table("Events", final, opts)
+    assert parse_value is not None and new["watermark"] > final["watermark"]  # cap moved forward
+
+
+def test_changed_options_restart_the_window_instead_of_resuming(simulator):  # pylint: disable=unused-argument
+    opts = TABLE_CONFIGS["Events"]
+    _, offset = _connector().read_table("Events", {}, opts)
+    assert "query" in offset
+    changed = {
+        **opts,
+        "filter": "PartitionKey ne 'zzz'",
+    }  # matches every row, but a different query
+    rows, _, _ = _drain(_connector(), "Events", changed, start=offset)
+    # Continuation discarded: the window is re-read from its start, so nothing is skipped.
+    assert len({r["RowKey"] for r in rows}) == len(_corpus("Events"))
+
+
+def test_legacy_mid_window_offset_without_fingerprint_still_resumes(simulator):  # pylint: disable=unused-argument
+    opts = TABLE_CONFIGS["Events"]
+    first, offset = _connector().read_table("Events", {}, opts)
+    n_first = len(list(first))
+    offset.pop("query")
+    rest, _, _ = _drain(_connector(), "Events", opts, start=offset)
+    assert len(rest) == len(_corpus("Events")) - n_first
+
+
+def test_schema_sample_size_zero_skips_inference(simulator):  # pylint: disable=unused-argument
+    schema = _connector().get_table_schema("Stores", {"schema_sample_size": "0"})
+    assert [f.name for f in schema.fields] == [
+        "PartitionKey",
+        "RowKey",
+        "Timestamp",
+        "_etag",
+        "_raw_properties",
+    ]
+
+
+@pytest.mark.parametrize(
+    "opt,val",
+    [
+        ("page_size", "0"),
+        ("page_size", "-5"),
+        ("max_records_per_batch", "0"),
+        ("schema_sample_size", "-1"),
+    ],
+)
+def test_non_positive_options_raise(simulator, opt, val):  # pylint: disable=unused-argument
+    opts = {**TABLE_CONFIGS["Events"], opt: val}
+    with pytest.raises(ValueError, match=opt):
+        rows, _ = _connector().read_table("Events", {}, opts)
+        list(rows)
+
+
+def test_non_string_connection_mode_raises_value_error(simulator):  # pylint: disable=unused-argument
+    conn = _connector(ingestion_modes='{"Events": 1}')
+    with pytest.raises(ValueError, match="ingestion_mode"):
+        conn.read_table_metadata("Events", {})
+
+
+def test_bearer_401_refreshes_token_once_when_sp_credentials_present(monkeypatch):
+    class R:
+        def __init__(self, code, body=None):
+            self.status_code, self._b, self.headers, self.text = code, body or {}, {}, ""
+
+        def json(self):
+            return self._b
+
+    c = TableServiceClient(
+        "a", access_token="old", tenant_id="t", client_id="c", client_secret="s", max_retries=2
+    )
+    seen = []
+
+    class S:
+        def get(self, url, headers, timeout):  # noqa: ARG002
+            seen.append(headers["Authorization"])
+            return R(401) if headers["Authorization"] == "Bearer old" else R(200, {"value": []})
+
+        def post(self, url, data, timeout):  # noqa: ARG002
+            return R(200, {"access_token": "new"})
+
+    c._session = S()  # pylint: disable=protected-access
+    c._get("T()", {})  # pylint: disable=protected-access
+    assert seen == ["Bearer old", "Bearer new"]
+
+    c2 = TableServiceClient("a", access_token="old", max_retries=2)
+    c2._session = S()  # pylint: disable=protected-access
+    from databricks.labs.community_connector.sources.azure_table_storage._client import (
+        TableServiceError,
+    )
+
+    with pytest.raises(TableServiceError, match="expired"):
+        c2._get("T()", {})  # pylint: disable=protected-access

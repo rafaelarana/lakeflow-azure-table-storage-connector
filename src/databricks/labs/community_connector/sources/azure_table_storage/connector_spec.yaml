@@ -123,6 +123,15 @@ connection:
         Incremental (cdc) reads stop at trigger start minus this many seconds,
         to absorb clock skew with the storage service. Defaults to 5.
 
+    - name: cursor_refresh_seconds
+      type: string
+      required: false
+      description: >
+        Continuous / processingTime pipelines only. When > 0, the incremental
+        upper bound moves forward to now minus the safety lag once the current
+        bound has been fully read and this many seconds have passed. Defaults to
+        0 (bound fixed at reader start, so triggered runs terminate).
+
   # ---------------------------------------------------------------------------
   # OAuth 2.0 flow definition (used by the service_principal auth method).
   #   flow       — m2m: client-credentials, non-interactive. Maps to UC's
