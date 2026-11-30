@@ -1,0 +1,20 @@
+# Example pipeline spec for the azure_table_storage connector, for the
+# community-connector CLI (create_pipeline / update_pipeline -ps).
+# Table names are case-sensitive and must match the storage account.
+connection_name: my_azure_tables
+objects:
+  # Small reference table: snapshot (default) also captures hard deletes
+  - table:
+      source_table: Stores
+  # Large append-heavy table: incremental by Timestamp
+  - table:
+      source_table: Events
+      connector_options:
+        community_connector_options:
+          options: {ingestion_mode: cdc, max_records_per_batch: "50000"}
+  # Writers soft-delete with a boolean flag: incremental with deletes
+  - table:
+      source_table: Products
+      connector_options:
+        community_connector_options:
+          options: {ingestion_mode: cdc_with_deletes, soft_delete_property: IsDeleted}

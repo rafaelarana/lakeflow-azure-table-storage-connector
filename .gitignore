@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+.venv/
+.env
+*.creds.json
+dev_config.json

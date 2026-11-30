@@ -1,0 +1,146 @@
+# azure_table_storage Community Connector Spec
+# This file defines the specification for the connector including
+# connection parameters and allowlist options.
+#
+# The Azure Table Storage connector supports three authentication methods:
+# 1. account_key       - Storage account key (Shared Key Lite signing).
+# 2. sas_token         - Account or table SAS token (read + list).
+# 3. service_principal - Microsoft Entra ID OAuth 2.0 client-credentials
+#                        (m2m). The UC COMMUNITY connection runs the flow and
+#                        injects the bearer token at query time; the connector
+#                        never holds the client secret or runs the exchange.
+#                        The principal needs the "Storage Table Data Reader"
+#                        role on the storage account.
+
+display_name: Azure Table Storage
+connection:
+  # ---------------------------------------------------------------------------
+  # Authentication Methods
+  # Choose ONE of the following authentication approaches.
+  # ---------------------------------------------------------------------------
+  auth_methods:
+    - name: account_key
+      description: >
+        Authenticate with a storage account access key (Shared Key Lite).
+        Simplest setup; the key grants full access to the account.
+      parameters:
+        - name: account_key
+          type: string
+          required: true
+          secret: true
+          description: >
+            Storage account access key (key1 or key2), base64-encoded as shown
+            in the Azure portal under Security + networking > Access keys.
+
+    - name: sas_token
+      description: >
+        Authenticate with a Shared Access Signature. Scope it to the Table
+        service with read (r) and list (l) permissions.
+      parameters:
+        - name: sas_token
+          type: string
+          required: true
+          secret: true
+          description: >
+            Account or table SAS token (the query string starting with sv=...),
+            with or without the leading '?'. Needs read and list permissions.
+
+    - name: service_principal
+      description: >
+        Authenticate as a Microsoft Entra ID service principal using the
+        OAuth 2.0 client-credentials (m2m) flow. Assign the principal the
+        "Storage Table Data Reader" role on the storage account. The token is
+        minted and refreshed by the Unity Catalog connection; the connector
+        receives it as access_token.
+      parameters:
+        - name: tenant_id
+          type: string
+          required: true
+          description: >
+            Microsoft Entra ID tenant (directory) ID. Selects the per-tenant
+            token endpoint used for the client-credentials exchange.
+
+        - name: client_id
+          type: string
+          required: true
+          description: >
+            Entra ID service principal (application) client ID.
+
+        - name: client_secret
+          type: string
+          required: true
+          secret: true
+          description: >
+            Client secret for the Entra ID service principal.
+
+  # ---------------------------------------------------------------------------
+  # Common Parameters (shared across all authentication methods)
+  # ---------------------------------------------------------------------------
+  parameters:
+    - name: account_name
+      type: string
+      required: true
+      description: >
+        Storage account name (the <account> in
+        https://<account>.table.core.windows.net).
+
+    - name: endpoint
+      type: string
+      required: false
+      description: >
+        Override the Table service endpoint, e.g. for sovereign clouds
+        (https://<account>.table.core.chinacloudapi.cn), a private endpoint
+        DNS name, or the Azurite emulator. Defaults to
+        https://<account_name>.table.core.windows.net.
+
+    - name: tables
+      type: string
+      required: false
+      description: >
+        Comma-separated allowlist of tables to expose. Defaults to every table
+        in the account.
+
+    - name: ingestion_modes
+      type: string
+      required: false
+      description: >
+        JSON object {"<table>": "snapshot|cdc|cdc_with_deletes"}. Takes
+        precedence over the table-level ingestion_mode option for the tables it
+        names; tables not listed default to snapshot. Use it when your runtime
+        does not forward per-table options to the metadata call.
+
+    - name: max_retries
+      type: string
+      required: false
+      description: >
+        Retries for throttled (429/503) and transient errors, with exponential
+        backoff that honours Retry-After. Defaults to 6.
+
+    - name: cursor_safety_lag_seconds
+      type: string
+      required: false
+      description: >
+        Incremental (cdc) reads stop at trigger start minus this many seconds,
+        to absorb clock skew with the storage service. Defaults to 5.
+
+  # ---------------------------------------------------------------------------
+  # OAuth 2.0 flow definition (used by the service_principal auth method).
+  #   flow       — m2m: client-credentials, non-interactive. Maps to UC's
+  #                community_oauth_flow=m2m; UC runs the exchange + refresh
+  #                server-side and injects `access_token` at query time.
+  #   token_url  — per-tenant token endpoint; `{tenant_id}` is interpolated
+  #                from the user-supplied tenant_id option.
+  #   scopes     — the Azure Storage resource `.default` scope.
+  # ---------------------------------------------------------------------------
+  oauth:
+    flow: m2m
+    token_url: https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token
+    scopes: https://storage.azure.com/.default
+
+# ============================================================================
+# External Options Allowlist
+# These table-specific options must be included in the externalOptionsAllowList
+# parameter of the UC connection to allow them to be passed through.
+# Use a comma-separated string of option names.
+# ============================================================================
+external_options_allowlist: "ingestion_mode,filter,page_size,max_records_per_batch,schema_sample_size,include_raw_properties,soft_delete_property,cursor_lookback_seconds"
